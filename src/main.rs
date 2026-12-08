@@ -1,4 +1,5 @@
 mod ax;
+mod config;
 mod display;
 mod eventtap;
 mod hotkeys;
@@ -18,6 +19,14 @@ pub(crate) use debug;
 fn main() {
     if std::env::args().any(|a| a == "--debug") {
         DEBUG.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    match config::load() {
+        Ok(config) => hotkeys::set_config(config),
+        Err(e) => {
+            eprintln!("Invalid config: {e}");
+            std::process::exit(1);
+        }
     }
 
     eventtap::run();

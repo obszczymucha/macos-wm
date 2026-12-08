@@ -6,3 +6,5 @@ edition = "2021"
 [dependencies]
 core-graphics = "0.23"
 core-foundation = "0.9"
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }

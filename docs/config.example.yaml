@@ -1,0 +1,22 @@
+# Copy to ~/.config/macos-wm/config.yaml and restart macos-wm.
+#
+# Modifiers: cmd ctrl option shift
+# Keys:
+#   a-z 0-9 f1-f12
+#   minus equal leftbracket rightbracket backslash semicolon quote comma period slash grave
+#   space tab return escape delete forwarddelete
+#   left right up down home end pageup pagedown
+
+# Actions: focus-top focus-bottom move-top move-bottom
+hotkeys:
+  cmd+k: focus-top
+  cmd+j: focus-bottom
+  cmd+shift+k: move-top
+  cmd+shift+j: move-bottom
+
+# Option + any key, to arrow keys only: left right up down
+remaps:
+  option+h: left
+  option+j: down
+  option+k: up
+  option+l: right

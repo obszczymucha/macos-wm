@@ -12,7 +12,7 @@ use core_graphics::window::{
 use std::ffi::c_void;
 use std::ptr;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
     Top,
     Bottom,

@@ -15,7 +15,8 @@
 //! runs off the tap thread, so the callback returns in microseconds and macOS
 //! has no reason to time the tap out in the first place.
 
-use crate::hotkeys::{self, Action, Remap};
+use crate::config::{Modifiers, Remap, KEYCODE_COUNT};
+use crate::hotkeys::{self, Action};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -111,11 +112,10 @@ static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// crate for a `Sync` channel.
 static ACTIONS: OnceLock<Mutex<Sender<Action>>> = OnceLock::new();
 
-/// Which remaps (by `hotkeys::REMAPS` slot) currently have their source key held
-/// down. Lets the key-up be rewritten even if Option was released first, so the
-/// app never sees "Left down, H up" and a stuck Left.
-static REMAP_HELD: [AtomicBool; hotkeys::REMAPS.len()] =
-    [const { AtomicBool::new(false) }; hotkeys::REMAPS.len()];
+/// Which remapped source keys (by keycode) are currently held down. Lets the
+/// key-up be rewritten even if Option was released first, so the app never sees
+/// "Left down, H up" and a stuck Left.
+static REMAP_HELD: [AtomicBool; KEYCODE_COUNT] = [const { AtomicBool::new(false) }; KEYCODE_COUNT];
 
 /// Turn a keyboard event into the remap's target key, in place. Option is
 /// stripped (Option+Left would jump by word); Shift is kept. The numeric-pad and
@@ -159,12 +159,14 @@ unsafe extern "C" fn tap_callback(
         ET_KEY_DOWN => {
             let keycode = CGEventGetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE);
             let flags = CGEventGetFlags(event);
-            let cmd = flags & FLAG_COMMAND != 0;
-            let shift = flags & FLAG_SHIFT != 0;
-            let option = flags & FLAG_OPTION != 0;
-            let ctrl = flags & FLAG_CONTROL != 0;
+            let modifiers = Modifiers {
+                cmd: flags & FLAG_COMMAND != 0,
+                ctrl: flags & FLAG_CONTROL != 0,
+                option: flags & FLAG_OPTION != 0,
+                shift: flags & FLAG_SHIFT != 0,
+            };
 
-            if let Some(action) = hotkeys::resolve(keycode, cmd, shift) {
+            if let Some(action) = hotkeys::resolve(keycode, modifiers) {
                 dispatch(action);
                 // Swallow the event so the keystroke doesn't also reach the
                 // focused app.
@@ -173,10 +175,10 @@ unsafe extern "C" fn tap_callback(
                 // Only a fresh press decides whether the key is remapped. Repeats
                 // keep that choice even if Option changed since, so the app always
                 // sees matching key-down and key-up events.
-                let held = &REMAP_HELD[remap.slot];
+                let held = &REMAP_HELD[keycode as usize];
                 if CGEventGetIntegerValueField(event, KEYBOARD_EVENT_AUTOREPEAT) == 0 {
                     held.store(
-                        hotkeys::resolve_remap(keycode, option, cmd, ctrl).is_some(),
+                        hotkeys::resolve_remap(keycode, modifiers).is_some(),
                         Ordering::Relaxed,
                     );
                 }
@@ -188,7 +190,7 @@ unsafe extern "C" fn tap_callback(
         ET_KEY_UP => {
             let keycode = CGEventGetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE);
             if let Some(remap) = hotkeys::remap_for(keycode) {
-                if REMAP_HELD[remap.slot].swap(false, Ordering::Relaxed) {
+                if REMAP_HELD[keycode as usize].swap(false, Ordering::Relaxed) {
                     apply_remap(event, CGEventGetFlags(event), remap);
                 }
             }
