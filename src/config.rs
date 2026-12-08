@@ -96,10 +96,12 @@ pub fn load() -> Result<Config, String> {
 
 fn parse(yaml: &str) -> Result<Config, String> {
     let raw: RawConfig = serde_saphyr::from_str(yaml).map_err(|e| e.to_string())?;
+    let hotkeys = raw.hotkeys.unwrap_or_default();
+    let remaps = raw.remaps.unwrap_or_default();
     let mut config = Config::empty();
 
-    for (keys, action) in raw.hotkeys.unwrap_or_default() {
-        let (modifiers, keycode) = parse_keys(&keys)?;
+    for (keys, action) in &hotkeys {
+        let (modifiers, keycode) = parse_keys(keys)?;
         // Without one of these the hotkey would swallow ordinary typing.
         if !(modifiers.cmd || modifiers.ctrl || modifiers.option) {
             return Err(format!("\"{keys}\": hotkeys need cmd, ctrl or option"));
@@ -107,7 +109,7 @@ fn parse(yaml: &str) -> Result<Config, String> {
         if find_hotkey(&config.hotkeys, modifiers, keycode).is_some() {
             return Err(format!("\"{keys}\" is mapped more than once"));
         }
-        let action = parse_action(&action).map_err(|e| format!("\"{keys}\": {e}"))?;
+        let action = parse_action(action).map_err(|e| format!("\"{keys}\": {e}"))?;
         config.hotkeys.push(Hotkey {
             modifiers,
             keycode,
@@ -115,8 +117,8 @@ fn parse(yaml: &str) -> Result<Config, String> {
         });
     }
 
-    for (keys, target) in raw.remaps.unwrap_or_default() {
-        let (modifiers, keycode) = parse_keys(&keys)?;
+    for (keys, target) in &remaps {
+        let (modifiers, keycode) = parse_keys(keys)?;
         let option_only = Modifiers {
             option: true,
             ..Default::default()
@@ -126,12 +128,19 @@ fn parse(yaml: &str) -> Result<Config, String> {
                 "\"{keys}\": remaps must be option+<key>, e.g. option+h"
             ));
         }
-        let remap = parse_target(&target).map_err(|e| format!("\"{keys}\": {e}"))?;
+        let remap = parse_target(target).map_err(|e| format!("\"{keys}\": {e}"))?;
         if config.remaps[keycode].replace(remap).is_some()
             || find_hotkey(&config.hotkeys, modifiers, keycode).is_some()
         {
             return Err(format!("\"{keys}\" is mapped more than once"));
         }
+    }
+
+    for (keys, action) in &hotkeys {
+        println!("Mapped {keys} to {action}.");
+    }
+    for (keys, target) in &remaps {
+        println!("Remapped {keys} to {target}.");
     }
     Ok(config)
 }
