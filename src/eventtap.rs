@@ -18,7 +18,7 @@
 use crate::config::{Modifiers, Remap, KEYCODE_COUNT};
 use crate::hotkeys::{self, Action};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -60,10 +60,6 @@ const FLAG_OPTION: u64 = 0x0008_0000;
 const FLAG_COMMAND: u64 = 0x0010_0000;
 const FLAG_NUMERIC_PAD: u64 = 0x0020_0000;
 const FLAG_SECONDARY_FN: u64 = 0x0080_0000;
-// Device-dependent left/right Option bits (NX_DEVICELALTKEYMASK /
-// NX_DEVICERALTKEYMASK). Cleared along with FLAG_OPTION so no app still sees
-// Option on a remapped key.
-const FLAG_DEVICE_OPTION: u64 = 0x0000_0020 | 0x0000_0040;
 
 // CGEventTapLocation::HID / Placement::HeadInsert / Options::Default.
 const TAP_LOCATION_HID: u32 = 0;
@@ -112,21 +108,69 @@ static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// crate for a `Sync` channel.
 static ACTIONS: OnceLock<Mutex<Sender<Action>>> = OnceLock::new();
 
-/// Which remapped source keys (by keycode) are currently held down. Lets the
-/// key-up be rewritten even if Option was released first, so the app never sees
-/// "Left down, H up" and a stuck Left.
-static REMAP_HELD: [AtomicBool; KEYCODE_COUNT] = [const { AtomicBool::new(false) }; KEYCODE_COUNT];
+/// The remap each source key (by keycode) is currently held down with, as its
+/// index + 1, or 0 for none. Lets the key-up be rewritten even if the modifier
+/// was released first, so the app never sees "Left down, H up" and a stuck Left.
+static REMAP_HELD: [AtomicUsize; KEYCODE_COUNT] = [const { AtomicUsize::new(0) }; KEYCODE_COUNT];
 
-/// Turn a keyboard event into the remap's target key, in place. Option is
-/// stripped (Option+Left would jump by word); Shift is kept. The numeric-pad and
-/// Fn flags match what a physical arrow key sends - some apps check them.
-unsafe fn apply_remap(event: CGEventRef, flags: u64, remap: Remap) {
-    CGEventSetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE, remap.to_keycode);
-    let flags =
-        (flags & !(FLAG_OPTION | FLAG_DEVICE_OPTION)) | FLAG_NUMERIC_PAD | FLAG_SECONDARY_FN;
-    CGEventSetFlags(event, flags);
-    // Replace the character Option+H would have typed ("˙") with the arrow's.
-    CGEventKeyboardSetUnicodeString(event, 1, &remap.to_char);
+/// Flags that come with the key itself rather than a held modifier. Some apps
+/// check them.
+fn key_flags(keycode: usize) -> u64 {
+    match keycode {
+        // Arrow keys.
+        0x7B..=0x7E => FLAG_NUMERIC_PAD | FLAG_SECONDARY_FN,
+        // F1-F12, Home, End, Page Up, Page Down, Forward Delete.
+        0x60..=0x65 | 0x67 | 0x6D | 0x6F | 0x73..=0x7A => FLAG_SECONDARY_FN,
+        _ => 0,
+    }
+}
+
+/// Replace the remap's source modifiers with its target ones. Anything else,
+/// e.g. Caps Lock or an extra Shift, is kept. Each modifier also has
+/// device-dependent left/right bits (NX_DEVICEL*KEYMASK / NX_DEVICER*KEYMASK),
+/// changed along with the main one so no app still sees the source modifier.
+fn remap_flags(flags: u64, remap: Remap) -> u64 {
+    let (from, to) = (remap.from, remap.to);
+    let mut flags = flags & !key_flags(remap.keycode) | key_flags(remap.to_keycode);
+    for (from, to, mask, device_left, device_right) in [
+        (from.shift, to.shift, FLAG_SHIFT, 0x02, 0x04),
+        (from.ctrl, to.ctrl, FLAG_CONTROL, 0x01, 0x2000),
+        (from.option, to.option, FLAG_OPTION, 0x20, 0x40),
+        (from.cmd, to.cmd, FLAG_COMMAND, 0x08, 0x10),
+    ] {
+        if to && flags & mask == 0 {
+            flags |= mask | device_left;
+        } else if from && !to {
+            flags &= !(mask | device_left | device_right);
+        }
+    }
+    flags
+}
+
+/// Turn a keyboard event into the remap's target key, in place.
+unsafe fn apply_remap(event: CGEventRef, remap: Remap) {
+    CGEventSetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE, remap.to_keycode as i64);
+    CGEventSetFlags(event, remap_flags(CGEventGetFlags(event), remap));
+    // Arrow keys carry a private-use "function key" character, e.g.
+    // NSLeftArrowFunctionKey. For other keys macOS works out the character from
+    // the new keycode and flags, which respects the keyboard layout.
+    let arrow: u16 = match remap.to_keycode {
+        0x7B => 0xF702, // Left
+        0x7C => 0xF703, // Right
+        0x7D => 0xF701, // Down
+        0x7E => 0xF700, // Up
+        _ => return,
+    };
+    CGEventKeyboardSetUnicodeString(event, 1, &arrow);
+}
+
+/// The remap stored in a `REMAP_HELD` slot.
+fn held_remap(slot: usize) -> Option<Remap> {
+    hotkeys::remap(slot.checked_sub(1)?)
+}
+
+fn held_slot(keycode: i64) -> Option<&'static AtomicUsize> {
+    REMAP_HELD.get(usize::try_from(keycode).ok()?)
 }
 
 /// Never blocks: a failed send (worker gone) just drops the action. The tap
@@ -171,27 +215,24 @@ unsafe extern "C" fn tap_callback(
                 // Swallow the event so the keystroke doesn't also reach the
                 // focused app.
                 CGEventSetType(event, ET_NULL);
-            } else if let Some(remap) = hotkeys::remap_for(keycode) {
+            } else if let Some(held) = held_slot(keycode) {
                 // Only a fresh press decides whether the key is remapped. Repeats
-                // keep that choice even if Option changed since, so the app always
-                // sees matching key-down and key-up events.
-                let held = &REMAP_HELD[keycode as usize];
+                // keep that choice even if the modifiers changed since, so the app
+                // always sees matching key-down and key-up events.
                 if CGEventGetIntegerValueField(event, KEYBOARD_EVENT_AUTOREPEAT) == 0 {
-                    held.store(
-                        hotkeys::resolve_remap(keycode, modifiers).is_some(),
-                        Ordering::Relaxed,
-                    );
+                    let index = hotkeys::resolve_remap(keycode as usize, modifiers);
+                    held.store(index.map_or(0, |i| i + 1), Ordering::Relaxed);
                 }
-                if held.load(Ordering::Relaxed) {
-                    apply_remap(event, flags, remap);
+                if let Some(remap) = held_remap(held.load(Ordering::Relaxed)) {
+                    apply_remap(event, remap);
                 }
             }
         }
         ET_KEY_UP => {
             let keycode = CGEventGetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE);
-            if let Some(remap) = hotkeys::remap_for(keycode) {
-                if REMAP_HELD[keycode as usize].swap(false, Ordering::Relaxed) {
-                    apply_remap(event, CGEventGetFlags(event), remap);
+            if let Some(held) = held_slot(keycode) {
+                if let Some(remap) = held_remap(held.swap(0, Ordering::Relaxed)) {
+                    apply_remap(event, remap);
                 }
             }
         }
@@ -253,5 +294,53 @@ pub fn run() {
         TAP.store(tap as *mut c_void, Ordering::SeqCst);
         CGEventTapEnable(tap, true);
         CFRunLoopRun();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEFT_CTRL: u64 = FLAG_CONTROL | 0x01;
+    const RIGHT_CTRL: u64 = FLAG_CONTROL | 0x2000;
+    const LEFT_CMD: u64 = FLAG_COMMAND | 0x08;
+    const RIGHT_CMD: u64 = FLAG_COMMAND | 0x10;
+    const LEFT_SHIFT: u64 = FLAG_SHIFT | 0x02;
+    const ARROW: u64 = FLAG_NUMERIC_PAD | FLAG_SECONDARY_FN;
+
+    #[test]
+    fn remapped_flags() {
+        let none = Modifiers::default();
+        let ctrl = Modifiers { ctrl: true, ..none };
+        let cmd = Modifiers { cmd: true, ..none };
+        let cmd_shift = Modifiers { shift: true, ..cmd };
+        let (c, left, home) = (0x08, 0x7B, 0x73);
+        for (from, keycode, to, to_keycode, before, after) in [
+            (ctrl, c, cmd, c, LEFT_CTRL, LEFT_CMD),
+            (ctrl, c, cmd, c, RIGHT_CTRL, LEFT_CMD),
+            (cmd, c, ctrl, c, RIGHT_CMD, LEFT_CTRL),
+            // A modifier on both sides stays as it was pressed.
+            (cmd, c, cmd_shift, c, RIGHT_CMD, RIGHT_CMD | LEFT_SHIFT),
+            (cmd_shift, c, cmd, c, RIGHT_CMD | LEFT_SHIFT, RIGHT_CMD),
+            // Flags that belong to the key follow the key.
+            (
+                cmd,
+                c,
+                none,
+                left,
+                LEFT_CMD | LEFT_SHIFT,
+                LEFT_SHIFT | ARROW,
+            ),
+            (cmd, left, none, home, LEFT_CMD | ARROW, FLAG_SECONDARY_FN),
+            (cmd, left, ctrl, c, LEFT_CMD | ARROW, LEFT_CTRL),
+        ] {
+            let remap = Remap {
+                from,
+                keycode,
+                to,
+                to_keycode,
+            };
+            assert_eq!(remap_flags(before, remap), after, "{remap:?}");
+        }
     }
 }

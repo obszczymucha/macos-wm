@@ -10,13 +10,13 @@ use std::path::PathBuf;
 /// Every key in `KEYS` has a virtual keycode below this.
 pub const KEYCODE_COUNT: usize = 128;
 
-/// The key a remapped key turns into.
+/// A key combination and the one it turns into.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Remap {
-    pub to_keycode: i64,
-    /// The character macOS attaches to the target key (arrow keys use the
-    /// private-use "function key" code points, e.g. NSLeftArrowFunctionKey).
-    pub to_char: u16,
+    pub from: Modifiers,
+    pub keycode: usize,
+    pub to: Modifiers,
+    pub to_keycode: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -35,15 +35,14 @@ pub struct Hotkey {
 
 pub struct Config {
     pub hotkeys: Vec<Hotkey>,
-    /// Indexed by source keycode.
-    pub remaps: [Option<Remap>; KEYCODE_COUNT],
+    pub remaps: Vec<Remap>,
 }
 
 impl Config {
     fn empty() -> Self {
         Config {
             hotkeys: Vec::new(),
-            remaps: [None; KEYCODE_COUNT],
+            remaps: Vec::new(),
         }
     }
 }
@@ -101,11 +100,7 @@ fn parse(yaml: &str) -> Result<Config, String> {
     let mut config = Config::empty();
 
     for (keys, action) in &hotkeys {
-        let (modifiers, keycode) = parse_keys(keys)?;
-        // Without one of these the hotkey would swallow ordinary typing.
-        if !(modifiers.cmd || modifiers.ctrl || modifiers.option) {
-            return Err(format!("\"{keys}\": hotkeys need cmd, ctrl or option"));
-        }
+        let (modifiers, keycode) = parse_source(keys)?;
         if find_hotkey(&config.hotkeys, modifiers, keycode).is_some() {
             return Err(format!("\"{keys}\" is mapped more than once"));
         }
@@ -118,22 +113,22 @@ fn parse(yaml: &str) -> Result<Config, String> {
     }
 
     for (keys, target) in &remaps {
-        let (modifiers, keycode) = parse_keys(keys)?;
-        let option_only = Modifiers {
-            option: true,
-            ..Default::default()
-        };
-        if modifiers != option_only {
-            return Err(format!(
-                "\"{keys}\": remaps must be option+<key>, e.g. option+h"
-            ));
-        }
-        let remap = parse_target(target).map_err(|e| format!("\"{keys}\": {e}"))?;
-        if config.remaps[keycode].replace(remap).is_some()
-            || find_hotkey(&config.hotkeys, modifiers, keycode).is_some()
+        let (from, keycode) = parse_source(keys)?;
+        let (to, to_keycode) = parse_keys(target).map_err(|e| format!("\"{keys}\": {e}"))?;
+        if config
+            .remaps
+            .iter()
+            .any(|r| r.from == from && r.keycode == keycode)
+            || find_hotkey(&config.hotkeys, from, keycode).is_some()
         {
             return Err(format!("\"{keys}\" is mapped more than once"));
         }
+        config.remaps.push(Remap {
+            from,
+            keycode,
+            to,
+            to_keycode,
+        });
     }
 
     for (keys, action) in &hotkeys {
@@ -150,6 +145,42 @@ pub fn find_hotkey(hotkeys: &[Hotkey], modifiers: Modifiers, keycode: usize) -> 
     hotkeys
         .iter()
         .find(|h| h.modifiers == modifiers && h.keycode == keycode)
+}
+
+/// Find the index of the remap for a key-down.
+///
+/// Modifiers must match exactly, so e.g. a remap of Option+H leaves Cmd+Option+H
+/// ("Hide Others") alone. The exception is an extra Shift when the target moves
+/// the cursor: with Option+H as Left, Option+Shift+H is Shift+Left (extend
+/// selection), unless it has a remap of its own.
+pub fn find_remap(remaps: &[Remap], modifiers: Modifiers, keycode: usize) -> Option<usize> {
+    let find = |modifiers, any_target| {
+        remaps.iter().position(|r| {
+            r.keycode == keycode
+                && r.from == modifiers
+                && (any_target || moves_cursor(r.to_keycode))
+        })
+    };
+    let unshifted = Modifiers {
+        shift: false,
+        ..modifiers
+    };
+    find(modifiers, true).or_else(|| find(unshifted, false))
+}
+
+/// Arrow keys, Home, End, Page Up and Page Down.
+fn moves_cursor(keycode: usize) -> bool {
+    matches!(keycode, 0x7B..=0x7E | 0x73 | 0x77 | 0x74 | 0x79)
+}
+
+/// Parse the keys of a hotkey or the source of a remap.
+fn parse_source(keys: &str) -> Result<(Modifiers, usize), String> {
+    let (modifiers, keycode) = parse_keys(keys)?;
+    // Without one of these it would take over ordinary typing.
+    if !(modifiers.cmd || modifiers.ctrl || modifiers.option) {
+        return Err(format!("\"{keys}\": needs cmd, ctrl or option"));
+    }
+    Ok((modifiers, keycode))
 }
 
 /// Parse e.g. `cmd+shift+k`.
@@ -189,47 +220,79 @@ fn parse_action(action: &str) -> Result<Action, String> {
     }
 }
 
-// ponytail: arrows only. Other targets need their own character and event flags
-// (see `apply_remap`).
-fn parse_target(target: &str) -> Result<Remap, String> {
-    let (to_keycode, to_char) = match target.to_lowercase().as_str() {
-        "left" => (0x7B, 0xF702),
-        "right" => (0x7C, 0xF703),
-        "down" => (0x7D, 0xF701),
-        "up" => (0x7E, 0xF700),
-        _ => {
-            return Err(format!(
-                "unsupported target \"{target}\", expected left, right, up or down"
-            ))
-        }
-    };
-    Ok(Remap {
-        to_keycode,
-        to_char,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NONE: Modifiers = Modifiers {
+        cmd: false,
+        ctrl: false,
+        option: false,
+        shift: false,
+    };
+    const CMD: Modifiers = Modifiers { cmd: true, ..NONE };
+    const CTRL: Modifiers = Modifiers { ctrl: true, ..NONE };
+    const OPTION: Modifiers = Modifiers {
+        option: true,
+        ..NONE
+    };
+
+    fn shift(modifiers: Modifiers) -> Modifiers {
+        Modifiers {
+            shift: true,
+            ..modifiers
+        }
+    }
 
     const EXAMPLE: &str = include_str!("../docs/config.example.yaml");
 
     #[test]
     fn example_remaps_are_vim_arrows() {
         let remaps = parse(EXAMPLE).unwrap().remaps;
-        let got: Vec<_> = (0..KEYCODE_COUNT)
-            .filter_map(|k| remaps[k].map(|r| (k, r.to_keycode, r.to_char)))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                (0x04, 0x7B, 0xF702), // H -> Left
-                (0x25, 0x7C, 0xF703), // L -> Right
-                (0x26, 0x7D, 0xF701), // J -> Down
-                (0x28, 0x7E, 0xF700), // K -> Up
-            ]
-        );
+        assert_eq!(remaps.len(), 4);
+        // H -> Left, J -> Down, K -> Up, L -> Right
+        for (keycode, to_keycode) in [(0x04, 0x7B), (0x26, 0x7D), (0x28, 0x7E), (0x25, 0x7C)] {
+            for modifiers in [OPTION, shift(OPTION)] {
+                let remap = remaps[find_remap(&remaps, modifiers, keycode).unwrap()];
+                assert_eq!((remap.to, remap.to_keycode), (NONE, to_keycode));
+            }
+            let cmd_option = Modifiers {
+                cmd: true,
+                ..OPTION
+            };
+            for modifiers in [NONE, shift(NONE), CMD, cmd_option] {
+                assert!(find_remap(&remaps, modifiers, keycode).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn remaps_any_modifiers() {
+        let yaml = "remaps:
+  ctrl+c: cmd+c
+  cmd+c: ctrl+c
+  ctrl+option+c: cmd+shift+v
+  option+h: left
+  option+shift+h: home
+  option+a: 1";
+        let remaps = parse(yaml).unwrap().remaps;
+        let ctrl_option = Modifiers {
+            ctrl: true,
+            ..OPTION
+        };
+        for (from, keycode, to, to_keycode) in [
+            (CTRL, 0x08, CMD, 0x08),
+            (CMD, 0x08, CTRL, 0x08),
+            (ctrl_option, 0x08, shift(CMD), 0x09),
+            (OPTION, 0x04, NONE, 0x7B),
+            (shift(OPTION), 0x04, NONE, 0x73),
+            (OPTION, 0x00, NONE, 0x12),
+        ] {
+            let remap = remaps[find_remap(&remaps, from, keycode).unwrap()];
+            assert_eq!((remap.to, remap.to_keycode), (to, to_keycode));
+        }
+        // An extra Shift only carries over to keys that move the cursor.
+        assert!(find_remap(&remaps, shift(CTRL), 0x08).is_none());
     }
 
     #[test]
@@ -268,7 +331,7 @@ mod tests {
         for yaml in ["hotkeys:\nremaps:\n", "hotkeys: {}", "remaps: {}"] {
             let config = parse(yaml).unwrap();
             assert!(config.hotkeys.is_empty());
-            assert!(config.remaps.iter().all(Option::is_none));
+            assert!(config.remaps.is_empty());
         }
     }
 
@@ -276,9 +339,12 @@ mod tests {
     fn rejects_mistakes() {
         for yaml in [
             "remaps:\n  h: left",
-            "remaps:\n  cmd+h: left",
+            "remaps:\n  shift+h: left",
+            "remaps:\n  option+h: nope",
+            "remaps:\n  option+h: super+a",
+            "remaps:\n  option+h: cmd",
+            "hotkeys:\n  cmd+c: focus-top\nremaps:\n  cmd+c: ctrl+c",
             "remaps:\n  option+nope: left",
-            "remaps:\n  option+h: a",
             "remaps:\n  option+h: left\n  option+h: right",
             "remaps:\n  option+h: left\n  Option+H: right",
             "remap:\n  option+h: left",

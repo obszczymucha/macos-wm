@@ -14,9 +14,16 @@ hotkeys:
   cmd+shift+k: move-top
   cmd+shift+j: move-bottom
 
-# Option + any key, to arrow keys only: left right up down
+# Any keys to any other keys, e.g. ctrl+option+c: cmd+shift+v
+# Like hotkeys, the keys on the left need cmd, ctrl or option.
+# A remap never triggers a hotkey or another remap.
+# Holding shift as well also works if the target is an arrow, home, end, pageup or
+# pagedown, to select text.
 remaps:
   option+h: left
   option+j: down
   option+k: up
   option+l: right
+  # Swap Ctrl+C and Cmd+C (in every app, so Cmd+C interrupts in terminals):
+  # ctrl+c: cmd+c
+  # cmd+c: ctrl+c

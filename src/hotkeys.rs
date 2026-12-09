@@ -17,21 +17,14 @@ pub fn set_config(config: Config) {
     let _ = CONFIG.set(config);
 }
 
-/// Look up the remap for a source keycode, ignoring modifiers.
-pub fn remap_for(keycode: i64) -> Option<Remap> {
-    *CONFIG.get()?.remaps.get(usize::try_from(keycode).ok()?)?
+/// Get a remap by the index `resolve_remap` returned.
+pub fn remap(index: usize) -> Option<Remap> {
+    CONFIG.get()?.remaps.get(index).copied()
 }
 
-/// Map a key-down to a key remap, if it is one.
-///
-/// Only fires for Option without Cmd/Ctrl, so system shortcuts like Cmd+Option+H
-/// ("Hide Others") are left alone. Shift is allowed and kept, so Option+Shift+H
-/// becomes Shift+Left (extend selection).
-pub fn resolve_remap(keycode: i64, modifiers: Modifiers) -> Option<Remap> {
-    if !modifiers.option || modifiers.cmd || modifiers.ctrl {
-        return None;
-    }
-    remap_for(keycode)
+/// Map a key-down to the index of its remap, if it has one.
+pub fn resolve_remap(keycode: usize, modifiers: Modifiers) -> Option<usize> {
+    config::find_remap(&CONFIG.get()?.remaps, modifiers, keycode)
 }
 
 /// Map a key-down to an action, if it is one of the configured hotkeys.
